@@ -5,8 +5,10 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.5.53", features = ["derive"] }
+ctrlc = "3.5.2"
 default-net = "0.22.0"
 env_logger = "0.11.8"
 log = "0.4.29"
 pnet = "0.35.0"
 pnet_packet = "0.35.0"
+rand = "0.10.0"

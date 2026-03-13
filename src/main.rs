@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use clap::Parser;
 use log::info;
 use pnet::datalink;
@@ -19,6 +22,13 @@ struct Args {
 }
 
 fn main() {
+    let running = Arc::new(AtomicBool::new(true));
+    let r = running.clone();
+    ctrlc::set_handler(move || {
+        r.store(false, Ordering::SeqCst);
+    })
+    .expect("Error setting Ctrl-C handler");
+
     let args = Args::parse();
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
@@ -30,6 +40,7 @@ fn main() {
     info!(r"| |/ / | | | __\ \ /\ / / |  _| |______| | '_ \ / _` | __/ _ \| '__|");
     info!(r"|   <| |_| | |_ \ V  V /| | | | |      | | | | | (_| | || (_) | |   ");
     info!(r"|_|\_\\__,_|\__| \_/\_/ |_|_| |_|      |_|_| |_|\__,_|\__\___/|_|   ");
+    info!("i will send packet");
 
     let gateway_mac = MacAddr::from(
         default_net::get_default_gateway()
@@ -75,7 +86,7 @@ fn main() {
         TcpOption::nop(),
         TcpOption::sack_perm(),
     ];
-    let tcp_options_len: usize = tcp_options.iter().map(|opt| opt.len()).sum();
+    let tcp_options_len: usize = tcp_options.iter().map(|opt| opt.data.len()).sum();
     let tcp_header_len = 20 + tcp_options_len;
     let data_offset = (tcp_header_len / 4) as u8;
 
@@ -90,7 +101,7 @@ fn main() {
     let mut tcp_packet = MutableTcpPacket::new(tcp_buf).unwrap();
     tcp_packet.set_source(1001);
     tcp_packet.set_destination(1001);
-    tcp_packet.set_sequence(0);
+    tcp_packet.set_sequence(rand::random::<u32>() as u32);
     tcp_packet.set_acknowledgement(0);
     tcp_packet.set_data_offset(data_offset);
     tcp_packet.set_reserved(0);
@@ -127,7 +138,7 @@ fn main() {
 
     // I WILL SEND PACKETS
     info!("sending packets");
-    loop {
+    while running.load(Ordering::SeqCst) {
         let _ = tx.send_to(&packet_buffer, None);
     }
 }
