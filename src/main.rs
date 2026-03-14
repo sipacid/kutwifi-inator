@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use clap::Parser;
 use log::info;
@@ -86,8 +87,11 @@ fn main() {
         TcpOption::nop(),
         TcpOption::sack_perm(),
     ];
-    let tcp_options_len: usize = tcp_options.iter().map(|opt| opt.data.len()).sum();
-    let tcp_header_len = 20 + tcp_options_len;
+    let tcp_options_len: usize = tcp_options
+        .iter()
+        .map(|opt| 1 + opt.length.len() + opt.data.len())
+        .sum();
+    let tcp_header_len = 20 + tcp_options_len.div_ceil(4) * 4;
     let data_offset = (tcp_header_len / 4) as u8;
 
     let eth_header_len = 14;
@@ -137,8 +141,20 @@ fn main() {
     eth_packet.set_ethertype(EtherTypes::Ipv4);
 
     // I WILL SEND PACKETS
+    let packet_count = Arc::new(AtomicU64::new(0));
+    let pc = packet_count.clone();
+    let r2 = running.clone();
+    std::thread::spawn(move || {
+        while r2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(5));
+            let count = pc.swap(0, Ordering::Relaxed);
+            info!("{} pps", count / 5);
+        }
+    });
+
     info!("sending packets");
     while running.load(Ordering::SeqCst) {
         let _ = tx.send_to(&packet_buffer, None);
+        packet_count.fetch_add(1, Ordering::Relaxed);
     }
 }
