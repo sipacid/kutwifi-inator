@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,6 +14,8 @@ use pnet::packet::tcp::{MutableTcpPacket, TcpFlags, TcpOption};
 use pnet::util::MacAddr;
 use pnet_packet::ethernet::EtherTypes;
 use pnet_packet::ip::IpNextHeaderProtocols;
+use pnet_packet::ipv6::MutableIpv6Packet;
+use pnet_packet::tcp::{ipv4_checksum, ipv6_checksum};
 
 #[derive(Parser)]
 struct Args {
@@ -49,7 +52,7 @@ fn main() {
             .mac_addr
             .octets(),
     );
-    let destination_ip: std::net::Ipv4Addr = args.destination_ip.parse().unwrap();
+    let destination_ip: IpAddr = args.destination_ip.parse().unwrap();
 
     let interface = match args.iface {
         Some(iface_str) => datalink::interfaces()
@@ -61,11 +64,12 @@ fn main() {
             .find(|iface| iface.is_up() && !iface.is_loopback() && !iface.ips.is_empty())
             .unwrap(),
     };
-    let interface_ip: std::net::Ipv4Addr = interface
+    let interface_ip: IpAddr = interface
         .ips
         .iter()
-        .find_map(|ip| match ip.ip() {
-            std::net::IpAddr::V4(v4) => Some(v4),
+        .find_map(|ip| match (destination_ip, ip.ip()) {
+            (IpAddr::V4(_), IpAddr::V4(v4)) => Some(IpAddr::V4(v4)),
+            (IpAddr::V6(_), IpAddr::V6(v6)) => Some(IpAddr::V6(v6)),
             _ => None,
         })
         .unwrap();
@@ -95,7 +99,10 @@ fn main() {
     let data_offset = (tcp_header_len / 4) as u8;
 
     let eth_header_len = 14;
-    let ip_header_len = 20;
+    let (ip_header_len, ether_type) = match destination_ip {
+        IpAddr::V4(_) => (20, EtherTypes::Ipv4),
+        IpAddr::V6(_) => (40, EtherTypes::Ipv6),
+    };
     let total_packet_len = eth_header_len + ip_header_len + tcp_header_len;
 
     let mut packet_buffer = vec![0u8; total_packet_len];
@@ -113,32 +120,52 @@ fn main() {
     tcp_packet.set_window(32768);
     tcp_packet.set_urgent_ptr(0);
     tcp_packet.set_options(tcp_options);
-    tcp_packet.set_checksum(pnet_packet::tcp::ipv4_checksum(
-        &tcp_packet.to_immutable(),
-        &interface_ip,
-        &destination_ip,
-    ));
+    match (interface_ip, destination_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            tcp_packet.set_checksum(ipv4_checksum(&tcp_packet.to_immutable(), &src, &dst));
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            tcp_packet.set_checksum(ipv6_checksum(&tcp_packet.to_immutable(), &src, &dst));
+        }
+        _ => panic!("ah yes, make it make sense"),
+    }
 
-    let mut ip_packet = MutableIpv4Packet::new(ip_buf).unwrap();
-    ip_packet.set_version(4);
-    ip_packet.set_header_length(5);
-    ip_packet.set_dscp(0);
-    ip_packet.set_ecn(0);
-    ip_packet.set_total_length((ip_header_len + tcp_packet.packet_size()) as u16);
-    ip_packet.set_identification(0);
-    ip_packet.set_flags(0b010); // don't fragment please :pleading:
-    ip_packet.set_fragment_offset(0);
-    ip_packet.set_ttl(64);
-    ip_packet.set_next_level_protocol(IpNextHeaderProtocols::Tcp);
-    ip_packet.set_source(interface_ip);
-    ip_packet.set_destination(destination_ip);
-    ip_packet.set_options(&[]);
-    ip_packet.set_checksum(pnet_packet::ipv4::checksum(&ip_packet.to_immutable()));
+    match (interface_ip, destination_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            let mut ip_packet = MutableIpv4Packet::new(ip_buf).unwrap();
+            ip_packet.set_version(4);
+            ip_packet.set_header_length(5);
+            ip_packet.set_dscp(0);
+            ip_packet.set_ecn(0);
+            ip_packet.set_total_length((ip_header_len + tcp_packet.packet_size()) as u16);
+            ip_packet.set_identification(0);
+            ip_packet.set_flags(0b010); // don't fragment please :pleading:
+            ip_packet.set_fragment_offset(0);
+            ip_packet.set_ttl(64);
+            ip_packet.set_next_level_protocol(IpNextHeaderProtocols::Tcp);
+            ip_packet.set_source(src);
+            ip_packet.set_destination(dst);
+            ip_packet.set_options(&[]);
+            ip_packet.set_checksum(pnet_packet::ipv4::checksum(&ip_packet.to_immutable()));
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let mut ip_packet = MutableIpv6Packet::new(ip_buf).unwrap();
+            ip_packet.set_version(6);
+            ip_packet.set_traffic_class(0);
+            ip_packet.set_flow_label(0);
+            ip_packet.set_payload_length(tcp_packet.packet_size() as u16);
+            ip_packet.set_next_header(IpNextHeaderProtocols::Tcp);
+            ip_packet.set_hop_limit(64);
+            ip_packet.set_source(src);
+            ip_packet.set_destination(dst);
+        }
+        _ => panic!("how the fuck did we get here?"),
+    }
 
     let mut eth_packet = MutableEthernetPacket::new(eth_buf).unwrap();
     eth_packet.set_source(interface_mac);
     eth_packet.set_destination(gateway_mac);
-    eth_packet.set_ethertype(EtherTypes::Ipv4);
+    eth_packet.set_ethertype(ether_type);
 
     // I WILL SEND PACKETS
     let packet_count = Arc::new(AtomicU64::new(0));
